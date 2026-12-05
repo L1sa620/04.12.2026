@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -21,6 +24,7 @@ namespace transfer {
     constexpr unsigned int wordBits = 32;
     constexpr DWORD chunkLimit = 1UL << 30;
     constexpr DWORD socketTimeout = 30000;
+    constexpr std::size_t bufferSize = 64 * 1024;
     using FileSizeHeader = std::array< std::uint32_t, 2 >;
 
     class Winsock {
@@ -166,6 +170,61 @@ namespace transfer {
       }
     }
 
+    static void receivePayload(SOCKET connection, HANDLE output, std::uint64_t size)
+    {
+      std::array< char, bufferSize > buffer{};
+      while (size > 0) {
+        const auto count = static_cast< int >(std::min< std::uint64_t >(buffer.size(), size));
+        const int received = receiveSome(connection, buffer.data(), count);
+        if (received == 0) {
+          throw std::runtime_error("File transfer ended early");
+        }
+
+        DWORD offset = 0;
+        const auto expected = static_cast< DWORD >(received);
+        while (offset < expected) {
+          DWORD written = 0;
+          if (!WriteFile(output, buffer.data() + offset, expected - offset, &written, nullptr)) {
+            throwFileError("WriteFile");
+          }
+          if (written == 0) {
+            throw std::runtime_error("Output file stopped accepting data");
+          }
+          offset += written;
+        }
+        size -= expected;
+      }
+
+      char extra = 0;
+      if (receiveSome(connection, &extra, sizeof(extra)) != 0) {
+        throw std::runtime_error("Sender exceeded the advertised file size");
+      }
+    }
+
+    static void savePayload(SOCKET connection, const wchar_t *path, std::uint64_t size)
+    {
+      const std::wstring partialPath = std::wstring(path) + L".part";
+      const HANDLE handle = CreateFileW(partialPath.c_str(), GENERIC_WRITE, 0, nullptr,
+          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (handle == INVALID_HANDLE_VALUE) {
+        throwFileError("CreateFileW(partial output)");
+      }
+
+      try {
+        File output(handle);
+        receivePayload(connection, output.get(), size);
+        if (!FlushFileBuffers(output.get())) {
+          throwFileError("FlushFileBuffers");
+        }
+        output.close();
+        if (!MoveFileExW(partialPath.c_str(), path, MOVEFILE_WRITE_THROUGH)) {
+          throwFileError("MoveFileExW(destination)");
+        }
+      } catch (...) {
+        DeleteFileW(partialPath.c_str());
+        throw;
+      }
+    }
   }
 }
 
@@ -286,5 +345,43 @@ std::uint64_t transfer::sendFile(const wchar_t *path, unsigned short port)
   if (reply != detail::saved) {
     throw std::runtime_error("Receiver did not confirm the saved file");
   }
+  return size;
+}
+
+std::uint64_t transfer::receiveFile(const wchar_t *path, unsigned short port)
+{
+  const detail::Winsock winsock;
+  const detail::Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  const BOOL exclusive = TRUE;
+  const auto option = reinterpret_cast< const char * >(&exclusive);
+  if (setsockopt(listener.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, option, sizeof(exclusive)) == SOCKET_ERROR) {
+    detail::throwSocketError("setsockopt(SO_EXCLUSIVEADDRUSE)");
+  }
+  const auto address = detail::makeAddress(port);
+  const auto socketAddress = reinterpret_cast< const sockaddr * >(&address);
+  if (bind(listener.get(), socketAddress, sizeof(address)) == SOCKET_ERROR) {
+    detail::throwSocketError("bind");
+  }
+  constexpr int backlog = 1;
+  if (listen(listener.get(), backlog) == SOCKET_ERROR) {
+    detail::throwSocketError("listen");
+  }
+
+  std::cout << "Listening on 127.0.0.1:" << port << std::endl;
+  const detail::Socket connection(accept(listener.get(), nullptr, nullptr));
+  detail::setTimeouts(connection.get());
+  detail::FileSizeHeader header{};
+  const auto bytes = reinterpret_cast< char * >(header.data());
+  detail::receiveAll(connection.get(), bytes, sizeof(header));
+  const auto highWord = static_cast< std::uint64_t >(ntohl(header[0]));
+  const auto size = (highWord << detail::wordBits) | ntohl(header[1]);
+  const auto maximum = static_cast< std::uint64_t >(std::numeric_limits< LONGLONG >::max());
+  if (size > maximum) {
+    throw std::runtime_error("File size exceeds the Windows file offset limit");
+  }
+
+  detail::savePayload(connection.get(), path, size);
+  detail::sendAll(connection.get(), &detail::saved, sizeof(detail::saved));
+  detail::finishSending(connection.get());
   return size;
 }
